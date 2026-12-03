@@ -1,0 +1,208 @@
+---
+- name: Permissions for {{ entry.path }}
+  vars:
+    changes_permissions: "{{ entry.owner is defined or entry.group is defined or entry.mode is defined }}"
+    permissions_differ: >-
+      {{
+        (entry.owner is defined and entry.owner != path_stat.stat.pw_name)
+        or (entry.group is defined and entry.group != path_stat.stat.gr_name)
+        or (entry.mode is defined and ((entry.mode | string | int(base=8)) != (path_stat.stat.mode | string | int(base=8))))
+      }}
+    attr_flags: "{{ (lsattr_info.stdout | default('')).split()[0] | default('') }}"
+    attr_letters: "{{ entry.chattr | default('') | regex_replace('^[+-=]', '') }}"
+    attr_op: "{{ (entry.chattr | default('='))[0] if (entry.chattr | default('='))[0] in ['+', '-', '='] else '=' }}"
+    attributes_differ: >-
+      {{
+        false if entry.chattr is not defined else (
+          (attr_op == '+' and (attr_letters | list | reject('in', attr_flags) | list | length > 0))
+          or (attr_op == '-' and (attr_letters | list | select('in', attr_flags) | list | length > 0))
+          or (attr_op == '=' and ((attr_flags | replace('-', '') | list | sort) != (attr_letters | list | sort)))
+        )
+      }}
+    removes_immutable: >-
+      {{
+        entry.chattr is defined
+        and (
+          (entry.chattr is match('^-') and 'i' in entry.chattr)
+          or
+          (entry.chattr is not match('^[-+]') and 'i' not in entry.chattr)
+        )
+      }}
+  block:
+    - name: Stat {{ entry.path }}
+      ansible.builtin.stat:
+        path: "{{ entry.path }}"
+      register: path_stat
+
+    - name: Check {{ entry.path }} is a file or directory
+      ansible.builtin.assert:
+        that:
+          - entry.path is defined
+          - path_stat.stat.exists
+          - path_stat.stat.isreg or path_stat.stat.isdir
+        fail_msg: "{{ entry.path }} must be an existing file or directory"
+
+    - name: Check recurse for {{ entry.path }}
+      when: entry.recurse | default(false) | bool
+      ansible.builtin.assert:
+        that:
+          - path_stat.stat.isdir
+          - entry.state | default('directory') == 'directory'
+        fail_msg: "recurse on {{ entry.path }} requires a directory and state: directory"
+
+    - name: Check mode of {{ entry.path }}
+      when: entry.mode is defined
+      ansible.builtin.assert:
+        that: entry.mode | string is match('^[0-7]{3,4}$')
+        fail_msg: "Mode of {{ entry.path }} must be an octal mode like 0644, got {{ entry.mode }}"
+
+    - name: Check chattr of {{ entry.path }}
+      when: entry.chattr is defined
+      ansible.builtin.assert:
+        that: entry.chattr is match('^[+-=]?[aAcCdDeFijmPsStTux]+$')
+        fail_msg: "chattr of {{ entry.path }} must look like +i or -a, got {{ entry.chattr }}"
+
+    - name: Check user {{ entry.owner | default('') }} exists
+      when: entry.owner is defined
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ entry.owner }}"
+
+    - name: Check group {{ entry.group | default('') }} exists
+      when: entry.group is defined
+      ansible.builtin.getent:
+        database: group
+        key: "{{ entry.group }}"
+
+    - name: Read mount of {{ entry.path }}
+      ansible.builtin.command:
+        argv:
+          - findmnt
+          - -T
+          - "{{ entry.path }}"
+          - -no
+          - FSTYPE,OPTIONS
+      register: mount_info
+      changed_when: false
+
+    - name: Check {{ entry.path }} can store permissions
+      when: changes_permissions | bool
+      vars:
+        fstype: "{{ mount_info.stdout.split()[0] }}"
+        options: "{{ mount_info.stdout.split()[1].split(',') }}"
+      ansible.builtin.assert:
+        that:
+          - fstype not in ['vfat', 'msdos', 'exfat', 'ntfs', 'ntfs3', 'iso9660', 'udf', 'squashfs']
+          - "'ro' not in options"
+        fail_msg: "{{ entry.path }} is on {{ fstype }} ({{ options | join(',') }}), permissions cannot be changed"
+
+    - name: Read attributes of {{ entry.path }}
+      ansible.builtin.command:
+        argv:
+          - lsattr
+          - -d
+          - "{{ entry.path }}"
+      register: lsattr_info
+      changed_when: false
+      failed_when: false
+
+    - name: Check {{ entry.path }} supports chattr
+      when: entry.chattr is defined
+      ansible.builtin.assert:
+        that:
+          - lsattr_info.rc == 0
+          - "'ro' not in mount_info.stdout.split()[1].split(',')"
+        fail_msg: "{{ entry.path }} cannot take file attributes: {{ lsattr_info.stderr | default(mount_info.stdout) }}"
+
+    - name: Check filesystem accepts {{ entry.chattr | default('') }} on {{ entry.path }}
+      when: entry.chattr is defined
+      block:
+        - name: Find the mount point of {{ entry.path }}
+          ansible.builtin.command:
+            argv:
+              - findmnt
+              - -T
+              - "{{ entry.path }}"
+              - -no
+              - TARGET
+          register: mount_point
+          changed_when: false
+
+        - name: Create an attribute probe on {{ mount_point.stdout }}
+          ansible.builtin.tempfile:
+            path: "{{ mount_point.stdout }}"
+            state: "{{ 'directory' if path_stat.stat.isdir else 'file' }}"
+            prefix: .ansible-file-permissions.
+          register: attr_probe
+          changed_when: false
+
+        - name: Try {{ entry.chattr | default('') }} on the probe
+          ansible.builtin.command:
+            argv:
+              - chattr
+              - "{{ entry.chattr }}"
+              - "{{ attr_probe.path }}"
+          register: chattr_probe
+          changed_when: false
+          failed_when: false
+      always:
+        - name: Clear probe flags that would block deletion
+          when: (attr_probe | default({})).path | default('') | length > 0
+          ansible.builtin.command:
+            argv:
+              - chattr
+              - "{{ item }}"
+              - "{{ attr_probe.path }}"
+          loop:
+            - -i
+            - -a
+          changed_when: false
+          failed_when: false
+
+        - name: Remove the attribute probe
+          when: (attr_probe | default({})).path | default('') | length > 0
+          ansible.builtin.file:
+            path: "{{ attr_probe.path }}"
+            state: absent
+          changed_when: false
+
+    - name: Report chattr check for {{ entry.path }}
+      when:
+        - entry.chattr is defined
+        - chattr_probe.rc | default(0) != 0
+      ansible.builtin.fail:
+        msg: "Filesystem of {{ entry.path }} does not accept chattr {{ entry.chattr }}: {{ chattr_probe.stderr | default(chattr_probe.stdout) }}"
+
+    - name: Check immutable {{ entry.path }} can be changed
+      when:
+        - permissions_differ | bool
+        - lsattr_info.rc == 0
+        - "'i' in lsattr_info.stdout.split()[0]"
+      ansible.builtin.assert:
+        that: removes_immutable | bool
+        fail_msg: "{{ entry.path }} is immutable. Clear the i attribute before changing permissions"
+
+    - name: Clear attributes on {{ entry.path }}
+      when:
+        - attributes_differ | bool
+        - removes_immutable | bool
+        - changes_permissions | bool
+      ansible.builtin.command:
+        argv: "{{ ['chattr', '-R', entry.chattr, entry.path] if (entry.recurse | default(false) | bool) else ['chattr', entry.chattr, entry.path] }}"
+
+    - name: Set owner, group and mode on {{ entry.path }}
+      when: changes_permissions | bool or entry.state is defined or entry.recurse | default(false) | bool
+      ansible.builtin.file:
+        path: "{{ entry.path }}"
+        state: "{{ entry.state | default(omit) }}"
+        owner: "{{ entry.owner | default(omit) }}"
+        group: "{{ entry.group | default(omit) }}"
+        mode: "{{ entry.mode | default(omit) }}"
+        recurse: "{{ entry.recurse | default(omit) }}"
+
+    - name: Set attributes on {{ entry.path }}
+      when:
+        - attributes_differ | bool
+        - not (removes_immutable | bool and changes_permissions | bool)
+      ansible.builtin.command:
+        argv: "{{ ['chattr', '-R', entry.chattr, entry.path] if (entry.recurse | default(false) | bool) else ['chattr', entry.chattr, entry.path] }}"

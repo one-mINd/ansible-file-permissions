@@ -1,0 +1,13 @@
+---
+- name: Install e2fsprogs
+  ansible.builtin.package:
+    name: e2fsprogs
+    state: present
+  when: file_permissions | selectattr('chattr', 'defined') | list | length > 0
+
+- name: Apply file permissions
+  ansible.builtin.include_tasks: entry.yml
+  loop: "{{ file_permissions }}"
+  loop_control:
+    loop_var: entry
+    label: "{{ entry.path }}"
